@@ -5,7 +5,7 @@ rfdetr==1.5.2  # newest release that fits transformers 4.x, torch 2.1.2 and py3.
 pydantic==2.5.3
 python-multipart==0.0.6
 httpx==0.26.0
-Pillow==10.1.0
+Pillow==10.3.0
 numpy==1.26.3
 transformers==4.52.4
 opencv-python==4.8.1.78
