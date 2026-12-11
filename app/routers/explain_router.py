@@ -40,6 +40,8 @@ MAX_BATCH_SIZE = 16
 # overlapping it on every axis (throughput, p95, p99).
 MAX_CONCURRENT_EXPLANATIONS = 1
 explain_semaphore = asyncio.Semaphore(MAX_CONCURRENT_EXPLANATIONS)
+# Widest chip width:height (or height:width) a visualization half is drawn at.
+MAX_ASPECT = 8
 
 async def get_model_handler(request: Request) -> ModelHandler:
     """Dependency to get the model handler from the app state."""
@@ -240,8 +242,20 @@ async def process_image(uri, bbox, theta, crop_bbox, model, device):
     # (full-frame, un-rotated) display image.
     if crop_bbox or has_bbox or abs(float(theta)) >= 0.1:
         image = chip
-    img_size = tuple(transformed_image.shape[-2:])
-    image = np.array(transforms.Resize(img_size)(Image.fromarray(image)))
+    # Returned at its own aspect ratio, not squashed to the model input:
+    # run_pairx needs the ratio to un-stretch the visualization
+    # (Wildbook#1748). Downscaled only as far as keeps the short side at the
+    # model input (no detail lost when PairX squashes it) and the long side
+    # within MAX_ASPECT of it, and always a copy, so neither a full frame nor
+    # a view keeping one alive waits for PairX.
+    dh, dw = transformed_image.shape[-2:]
+    h, w = image.shape[:2]
+    scale = min(1, max(dh / h, dw / w), dh * MAX_ASPECT / max(h, w))
+    if scale < 1:
+        image = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
+                           interpolation=cv2.INTER_AREA)
+    else:
+        image = image.copy()
     return image, transformed_image.to(device)
 
 def process_asyncio_result(result):
@@ -264,6 +278,22 @@ def process_asyncio_result(result):
         raise HTTPException(status_code=500, detail="Internal Server Error")
     image, transform = result
     return image, transform
+
+def resize_to_model_input(image, transformed_image):
+    """PairX draws on the display image in tensor coordinates, so it must be
+    the same size as the model input."""
+    img_size = tuple(transformed_image.shape[-2:])
+    return np.array(transforms.Resize(img_size)(Image.fromarray(image)))
+
+def restore_aspect(half, image, drawn):
+    """Scale one half of a PairX visualization, drawn on `drawn` (the model
+    input size), back to the aspect ratio of `image`, keeping its height.
+    The ratio is capped at MAX_ASPECT so a degenerate bbox cannot produce an
+    unbounded image."""
+    (h, w), (dh, dw) = image.shape[:2], drawn.shape[:2]
+    ratio = min(max(w / h, 1 / MAX_ASPECT), MAX_ASPECT)
+    width = max(1, round(half.shape[1] * ratio / (dw / dh)))
+    return cv2.resize(half, (width, half.shape[0]))
 
 def run_pairx_locked(lock, *args, **kwargs):
     """Run PAIR-X holding `lock`, excluding other forwards on the same model.
@@ -312,13 +342,16 @@ def run_pairx(imgs1_transformed, imgs2_transformed, imgs1, imgs2, model, layer_k
     if not layer_key in dict(model.named_modules()):
         raise HTTPException(status_code=400, detail="Invalid layer key")
 
+    drawn1 = [resize_to_model_input(i, t) for i, t in zip(imgs1, imgs1_transformed)]
+    drawn2 = [resize_to_model_input(i, t) for i, t in zip(imgs2, imgs2_transformed)]
+
     pairx_imgs = []
     try:
         pairx_imgs = explain(
             torch.cat(imgs1_transformed),
             torch.cat(imgs2_transformed),
-            imgs1,
-            imgs2,
+            drawn1,
+            drawn2,
             model,
             [layer_key],
             k_lines=k_lines,
@@ -351,13 +384,19 @@ def run_pairx(imgs1_transformed, imgs2_transformed, imgs1, imgs2, model, layer_k
         model.zero_grad(set_to_none=True)
     
     toReturn = []
-    for pairx_img in pairx_imgs:
+    for pairx_img, img1, img2, d1, d2 in zip(pairx_imgs, imgs1, imgs2, drawn1, drawn2):
         pairx_height = pairx_img.shape[0] // 2
 
         if visualization_type == "only_lines":
             pairx_img = pairx_img[:pairx_height]
         elif visualization_type == "only_colors":
             pairx_img = pairx_img[pairx_height:]
+
+        # PairX lays the two images side by side at the square model input
+        # size; un-stretch each half to its own chip's aspect ratio.
+        mid = pairx_img.shape[1] // 2
+        pairx_img = cv2.hconcat([restore_aspect(pairx_img[:, :mid], img1, d1),
+                                 restore_aspect(pairx_img[:, mid:], img2, d2)])
 
         # pairx.explain() returns RGB (the JET colormap is converted to RGB
         # in display_image_with_heatmap, and matplotlib's mcolors.to_rgb is
