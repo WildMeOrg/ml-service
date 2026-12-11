@@ -74,5 +74,32 @@ def test_extreme_bbox_output_width_is_capped(tmp_path):
 
     img1, vis = _explain(tmp_path, frame, [0, 0, 4000, 1], [0, 0, 4000, 1])
 
-    assert max(img1.shape[:2]) == 440, "display must be capped at the model input"
+    assert max(img1.shape[:2]) == 440 * explain_router.MAX_ASPECT
     assert vis.shape == (880, 2 * 440 * explain_router.MAX_ASPECT, 3)
+
+
+def test_large_chip_keeps_short_side_detail(tmp_path):
+    """Downscaling must stop at the model input on the short side; going
+    further throws away detail PairX then stretches back up."""
+    frame = np.full((1000, 3400, 3), 90, np.uint8)
+
+    img1, _ = _explain(tmp_path, frame, [100, 100, 3200, 800], [100, 100, 3200, 800])
+
+    assert img1.shape[:2] == (440, 1760)
+
+
+def test_display_is_a_copy_not_a_view_of_the_frame(tmp_path):
+    path = tmp_path / "img.png"
+    Image.fromarray(np.full((200, 300, 3), 90, np.uint8)).save(path)
+    frames = []
+    real = explain_router.get_chip_from_img
+
+    def recording(img, bbox, theta):
+        frames.append(img)
+        return real(img, bbox, theta)
+
+    with patch.object(explain_router, "get_chip_from_img", recording):
+        display, _ = asyncio.run(explain_router.process_image(
+            str(path), [10, 20, 50, 40], 0.0, False, _miewid_stub(), "cpu"))
+
+    assert not np.shares_memory(display, frames[0])

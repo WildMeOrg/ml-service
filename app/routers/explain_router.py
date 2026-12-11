@@ -244,11 +244,13 @@ async def process_image(uri, bbox, theta, crop_bbox, model, device):
         image = chip
     # Returned at its own aspect ratio, not squashed to the model input:
     # run_pairx needs the ratio to un-stretch the visualization
-    # (Wildbook#1748). Capped at the model input size and always a copy, so
-    # neither a full frame nor a view keeping one alive waits for PairX.
-    max_side = max(transformed_image.shape[-2:])
+    # (Wildbook#1748). Downscaled only as far as keeps the short side at the
+    # model input (no detail lost when PairX squashes it) and the long side
+    # within MAX_ASPECT of it, and always a copy, so neither a full frame nor
+    # a view keeping one alive waits for PairX.
+    dh, dw = transformed_image.shape[-2:]
     h, w = image.shape[:2]
-    scale = max_side / max(h, w)
+    scale = min(1, max(dh / h, dw / w), dh * MAX_ASPECT / max(h, w))
     if scale < 1:
         image = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
                            interpolation=cv2.INTER_AREA)
