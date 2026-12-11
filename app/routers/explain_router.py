@@ -40,6 +40,8 @@ MAX_BATCH_SIZE = 16
 # overlapping it on every axis (throughput, p95, p99).
 MAX_CONCURRENT_EXPLANATIONS = 1
 explain_semaphore = asyncio.Semaphore(MAX_CONCURRENT_EXPLANATIONS)
+# Widest chip width:height (or height:width) a visualization half is drawn at.
+MAX_ASPECT = 8
 
 async def get_model_handler(request: Request) -> ModelHandler:
     """Dependency to get the model handler from the app state."""
@@ -240,8 +242,18 @@ async def process_image(uri, bbox, theta, crop_bbox, model, device):
     # (full-frame, un-rotated) display image.
     if crop_bbox or has_bbox or abs(float(theta)) >= 0.1:
         image = chip
-    # Returned at its own size, not the model input size: run_pairx needs the
-    # chip's aspect ratio to un-stretch the visualization (Wildbook#1748).
+    # Returned at its own aspect ratio, not squashed to the model input:
+    # run_pairx needs the ratio to un-stretch the visualization
+    # (Wildbook#1748). Capped at the model input size and always a copy, so
+    # neither a full frame nor a view keeping one alive waits for PairX.
+    max_side = max(transformed_image.shape[-2:])
+    h, w = image.shape[:2]
+    scale = max_side / max(h, w)
+    if scale < 1:
+        image = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
+                           interpolation=cv2.INTER_AREA)
+    else:
+        image = image.copy()
     return image, transformed_image.to(device)
 
 def process_asyncio_result(result):
@@ -273,9 +285,12 @@ def resize_to_model_input(image, transformed_image):
 
 def restore_aspect(half, image, drawn):
     """Scale one half of a PairX visualization, drawn on `drawn` (the model
-    input size), back to the aspect ratio of `image`, keeping its height."""
+    input size), back to the aspect ratio of `image`, keeping its height.
+    The ratio is capped at MAX_ASPECT so a degenerate bbox cannot produce an
+    unbounded image."""
     (h, w), (dh, dw) = image.shape[:2], drawn.shape[:2]
-    width = max(1, round(half.shape[1] * (w / h) / (dw / dh)))
+    ratio = min(max(w / h, 1 / MAX_ASPECT), MAX_ASPECT)
+    width = max(1, round(half.shape[1] * ratio / (dw / dh)))
     return cv2.resize(half, (width, half.shape[0]))
 
 def run_pairx_locked(lock, *args, **kwargs):
